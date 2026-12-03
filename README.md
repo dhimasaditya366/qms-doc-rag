@@ -1,5 +1,7 @@
 # Ask your QMS documents — a small, measured RAG demo
 
+**Live demo:** https://qms-doc-rag.vercel.app · [/stats](https://qms-doc-rag.vercel.app/stats) · [/documents](https://qms-doc-rag.vercel.app/documents) (10 questions/hour per visitor; runs on a free tier, so answers may come from a fallback model)
+
 Ask questions about a set of ISO 9001-style quality documents (quality manual, SOPs, a work instruction) and get short answers **grounded in those documents, with citations to the exact chunks**. When retrieval is weak, the app says *"Not found in the documents"* instead of guessing.
 
 The documents are fictional and were written for this demo: "Northwind Precision Parts" is a made-up machining company.
@@ -111,7 +113,7 @@ Both layers refused everything they should, and the threshold sits below the low
 - **429:** either per-minute or per-day quota.
 - **404:** a retired model.
 
-The client tries models in order, giving each a time budget so one hanging model can't use up the whole request. It also remembers per instance when a model hit its *daily* quota (skipped for 10 minutes) or doesn't exist (skipped for 1 hour). Without that cooldown, every request paid two wasted round trips first. The chain goes from the best model to the cheapest, so quality degrades gracefully instead of failing. Every attempt is logged (`model_attempts`), so the fallback rate shows on `/stats` instead of being hidden.
+The client tries models in order, giving each 8 seconds before moving on (a grounded answer normally takes 1–3 s). It also keeps a per-instance cooldown: a model that hit its *daily* quota is skipped for 10 minutes, a missing model for 1 hour, a timed-out one for 2 minutes, and an overloaded one (503) for 1 minute. The first live request after deploying showed why: the primary returned 503 and the first fallback hung, which took 27 s with the original 20-second budget per model. Without the cooldown, every following request would pay the same penalty. The chain goes from the best model to the cheapest, so quality degrades gracefully instead of failing. Every attempt is logged (`model_attempts`), so the fallback rate shows on `/stats` instead of being hidden.
 
 **Provider-agnostic client.** The client speaks only the OpenAI-compatible format, configured by `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` / `AI_FALLBACK_MODELS`. Moving to OpenAI, OpenRouter, Groq or a local server is an env change. The cost of this choice: provider-specific features such as Gemini's embedding `task_type` (separate query vs. document embeddings) aren't available.
 

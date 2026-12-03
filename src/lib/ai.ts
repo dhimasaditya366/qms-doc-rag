@@ -50,6 +50,9 @@ export const estimateTokens = (text: string) => Math.ceil(text.length / 4);
 const cooldownUntil = new Map<string, number>();
 const DAILY_QUOTA_COOLDOWN_MS = 10 * 60_000;
 const NOT_FOUND_COOLDOWN_MS = 60 * 60_000;
+// Overloaded or hanging models usually stay that way for a while: skip them briefly too.
+const TIMEOUT_COOLDOWN_MS = 2 * 60_000;
+const OVERLOADED_COOLDOWN_MS = 60_000;
 
 /**
  * One Chat Completions call with model fallback. A busy (503), rate-limited
@@ -70,7 +73,8 @@ export async function chatComplete(
 ): Promise<{ text: string; model: string; usage: Usage; attempts: string[] }> {
   const config = getConfig();
   const deadline = Date.now() + (opts.deadlineMs ?? 45_000);
-  const attemptMs = opts.attemptMs ?? 20_000;
+  // A grounded answer from a flash model takes 1–3 s; a model still silent after 8 s is better skipped.
+  const attemptMs = opts.attemptMs ?? 8_000;
   const attempts: string[] = [];
   let lastStatus: number | undefined;
   let dropReasoning = false;
@@ -104,6 +108,7 @@ export async function chatComplete(
       });
     } catch {
       attempts.push(`${model}:timeout`);
+      cooldownUntil.set(model, Date.now() + TIMEOUT_COOLDOWN_MS);
       continue;
     }
 
@@ -133,6 +138,7 @@ export async function chatComplete(
     attempts.push(`${model}:${res.status}`);
     if (res.status === 429 && /PerDay/i.test(fullDetail)) cooldownUntil.set(model, Date.now() + DAILY_QUOTA_COOLDOWN_MS);
     if (res.status === 404) cooldownUntil.set(model, Date.now() + NOT_FOUND_COOLDOWN_MS);
+    if (res.status === 503) cooldownUntil.set(model, Date.now() + OVERLOADED_COOLDOWN_MS);
     // Some providers/models reject reasoning_effort: retry the same model once without it.
     if (res.status === 400 && !dropReasoning && /reasoning/i.test(detail)) {
       dropReasoning = true;
