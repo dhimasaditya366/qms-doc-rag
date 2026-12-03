@@ -1,4 +1,4 @@
-import { chatComplete, embed, embedModel, AiError, type Usage } from "./ai";
+import { chatComplete, embed, embedModel, seedCooldowns, AiError, type Usage } from "./ai";
 import { db, toVector } from "./db";
 import { chatCostUsd, embedCostUsd } from "./pricing";
 
@@ -65,6 +65,16 @@ function buildUserPrompt(question: string, chunks: RetrievedChunk[]) {
   return `Sources:\n\n${sources}\n\n===\n\nQuestion: ${question}`;
 }
 
+/** Model outcomes from the last 15 minutes across all instances, newest first. */
+async function recentModelAttempts() {
+  const { rows } = await db().query(
+    `select created_at, model_attempts from rag.request_logs
+      where created_at > now() - interval '15 minutes' and cardinality(model_attempts) > 0
+      order by created_at desc limit 50`
+  );
+  return rows.map((row) => ({ at: new Date(row.created_at), attempts: row.model_attempts as string[] }));
+}
+
 /** Full RAG pipeline: embed → retrieve → threshold gate → grounded generation → citations → log. */
 export async function answerQuestion(
   question: string,
@@ -86,6 +96,9 @@ export async function answerQuestion(
     generationMs: 0,
   };
 
+  // Runs in parallel with retrieval; it must never fail the request.
+  const recentAttempts = recentModelAttempts().catch(() => []);
+
   try {
     const { chunks, embedTokens } = await retrieve(question);
     result.retrievalMs = Date.now() - t0;
@@ -98,6 +111,7 @@ export async function answerQuestion(
       result.status = "not_found";
       result.answer = NOT_FOUND_TEXT;
     } else {
+      seedCooldowns(await recentAttempts);
       const t1 = Date.now();
       const { text, model, usage, attempts } = await chatComplete(
         [

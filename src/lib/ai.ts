@@ -43,9 +43,10 @@ export const embedDims = () => Number(env("EMBED_DIMS") || 768);
 export const estimateTokens = (text: string) => Math.ceil(text.length / 4);
 
 /**
- * Per-instance cooldown: a model that has used its daily quota (or does not
- * exist for this key) is skipped for a while instead of costing a round trip
- * on every request. Lives in memory, so it resets on cold start — that is fine.
+ * Cooldown: a model that is out of quota, missing, overloaded or hanging is
+ * skipped for a while instead of costing a round trip (or a timeout) on every
+ * request. Kept in memory and seeded from the request log (seedCooldowns), so
+ * a cold serverless instance also knows what other instances just saw.
  */
 const cooldownUntil = new Map<string, number>();
 const DAILY_QUOTA_COOLDOWN_MS = 10 * 60_000;
@@ -53,6 +54,35 @@ const NOT_FOUND_COOLDOWN_MS = 60 * 60_000;
 // Overloaded or hanging models usually stay that way for a while: skip them briefly too.
 const TIMEOUT_COOLDOWN_MS = 2 * 60_000;
 const OVERLOADED_COOLDOWN_MS = 60_000;
+
+/** Cooldown for a failed attempt as logged in model_attempts ("model:503", "model:timeout", ...). */
+function cooldownFor(outcome: string): number {
+  if (outcome === "429") return DAILY_QUOTA_COOLDOWN_MS / 2; // the log doesn't say per-day vs per-minute
+  if (outcome === "404") return NOT_FOUND_COOLDOWN_MS;
+  if (outcome === "timeout") return TIMEOUT_COOLDOWN_MS;
+  if (/^5\d\d$/.test(outcome)) return OVERLOADED_COOLDOWN_MS;
+  return 0; // ok, empty, 400…
+}
+
+/**
+ * Seed the cooldown from attempts made recently by any instance, newest first.
+ * Only the latest real outcome per model counts: a model that has since
+ * answered "ok" is usable again.
+ */
+export function seedCooldowns(recent: { at: Date; attempts: string[] }[]) {
+  const seen = new Set<string>();
+  for (const { at, attempts } of recent) {
+    for (const attempt of [...attempts].reverse()) {
+      const i = attempt.lastIndexOf(":");
+      const model = attempt.slice(0, i);
+      const outcome = attempt.slice(i + 1);
+      if (outcome === "cooldown" || seen.has(model)) continue; // a skip says nothing new about the model
+      seen.add(model);
+      const until = at.getTime() + cooldownFor(outcome);
+      if (until > Date.now() && until > (cooldownUntil.get(model) ?? 0)) cooldownUntil.set(model, until);
+    }
+  }
+}
 
 /**
  * One Chat Completions call with model fallback. A busy (503), rate-limited
